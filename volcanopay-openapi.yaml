@@ -1,0 +1,1058 @@
+openapi: 3.0.3
+
+info:
+  title: WooCommerce × PowerTranz API
+  version: 1.0.0
+  description: |
+    API contract del plugin de pagos WooCommerce desarrollado por **Volcano Labs** 
+    para BAC Credomatic Nicaragua, usando el gateway **PowerTranz**.
+
+    Este documento está dirigido al equipo de integración de **POS Master** y cubre 
+    únicamente el contrato de la API: endpoints, schemas de request/response y 
+    ciclo de vida de pagos.
+
+    > ⚠️ **Confidencial** — Para uso exclusivo de integración. No redistribuir.
+
+    ---
+
+    ## Flujo de Pago (3DS2 Hosted Page)
+
+    ```
+    1. WooCommerce  → POST /spi/sale        → PowerTranz
+    2. PowerTranz   → { SpiToken, RedirectData }
+    3. Browser      → 3DS challenge (hosted page de PowerTranz)
+    4. PowerTranz   → POST MerchantResponseUrl con SpiToken
+    5. WooCommerce  → POST /spi/payment (SpiToken) → PowerTranz
+    6. PowerTranz   → { Approved, TransactionIdentifier, ... }
+    7. WooCommerce  → Orden cambia a "processing" o "failed"
+    ```
+
+    > ℹ️ POS Master **no debe leer el estado de la orden** hasta recibir 
+    > confirmación de que el paso 6 completó (estado `processing`).
+
+    ---
+
+    ## Ambientes
+
+    | Ambiente   | Base URL                            |
+    |------------|-------------------------------------|
+    | Producción | `https://gateway.ptranz.com/api`    |
+    | Staging    | `https://staging.ptranz.com/api`    |
+
+    ---
+
+    ## Estados de Orden WooCommerce
+
+    | Estado        | Significado                              | Estado PowerTranz                        |
+    |---------------|------------------------------------------|------------------------------------------|
+    | `pending`     | Orden creada, pago no iniciado           | Pre-pago                                 |
+    | `on-hold`     | Esperando completar 3DS                  | Entre `/spi/sale` y `/spi/payment`       |
+    | `processing`  | Pago confirmado — iniciar fulfillment    | `/spi/payment` devolvió `Approved: true` |
+    | `completed`   | Orden completada y cerrada               | Post-fulfillment                         |
+    | `failed`      | Pago rechazado o error                   | `/spi/payment` devolvió `Approved: false`|
+    | `refunded`    | Reembolso procesado                      | `/refund` exitoso                        |
+    | `cancelled`   | Orden cancelada                          | Puede o no haber intentado pago          |
+
+  contact:
+    name: Volcano Labs
+    url: https://volcanolabs.agency
+
+servers:
+  - url: https://gateway.ptranz.com/api
+    description: Producción
+  - url: https://staging.ptranz.com/api
+    description: Staging / Testing
+
+security:
+  - PowerTranzAuth: []
+
+tags:
+  - name: Health
+    description: Verificación de disponibilidad del gateway
+  - name: Sale & Auth
+    description: |
+      Iniciar transacciones con autenticación 3DS2.  
+      `/spi/sale` cobra inmediatamente. `/spi/auth` reserva fondos para captura posterior.
+  - name: Payment Completion
+    description: |
+      Completar el pago después de que el cliente pasa el desafío 3DS.  
+      Este endpoint **no requiere autenticación** — el `SpiToken` actúa como credencial de sesión.
+  - name: Risk Management
+    description: Pre-autenticación 3DS sin transacción financiera (fraud check / tokenización).
+  - name: Capture
+    description: Capturar fondos de una autorización previa. Soporta captura parcial.
+  - name: Refund
+    description: Reembolsar una transacción completada. Soporta reembolso parcial.
+  - name: Void
+    description: |
+      Anular una autorización. 
+      > ⚠️ Solo se admiten anulaciones **totales** — no parciales.
+  - name: WooCommerce Orders
+    description: |
+      Referencia de los campos de la orden WooCommerce que POS Master necesita leer.  
+      Disponibles vía WooCommerce REST API: `GET /wp-json/wc/v3/orders/{id}`
+
+paths:
+
+  /alive:
+    get:
+      tags: [Health]
+      summary: Health check del gateway
+      description: Verifica que el gateway de PowerTranz esté disponible. Requiere autenticación.
+      operationId: checkAlive
+      responses:
+        '200':
+          description: Gateway disponible
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Status:
+                    type: string
+                    example: "OK"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/GatewayError'
+
+  /spi/sale:
+    post:
+      tags: [Sale & Auth]
+      summary: Iniciar venta con 3DS2
+      description: |
+        Inicia una transacción de venta con autenticación 3DS2.  
+        PowerTranz devuelve un `SpiToken` y `RedirectData` para mostrar la página 
+        de desafío 3DS al cliente.
+
+        Después de que el cliente completa el desafío, PowerTranz hace POST al 
+        `MerchantResponseUrl` con el `SpiToken`. El plugin entonces llama a 
+        `POST /spi/payment` para finalizar la transacción.
+
+        **Flujo con Hosted Page (implementación actual):** el campo `Source` 
+        (datos de tarjeta) **no se envía** — la página hospedada de PowerTranz 
+        captura los datos directamente.
+      operationId: saleWith3DS
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaleRequest'
+            example:
+              TransactionIdentifier: "550e8400-e29b-41d4-a716-446655440000"
+              TotalAmount: 150.00
+              TaxAmount: 19.50
+              CurrencyCode: "840"
+              ThreeDSecure: true
+              OrderIdentifier: "1042"
+              BillingAddress:
+                FirstName: "Juan"
+                LastName: "García"
+                Line1: "Rotonda El Güegüense 2c al norte"
+                Line2: ""
+                City: "Managua"
+                County: "NI"
+                CountryCode: "558"
+                EmailAddress: "juan@ejemplo.com"
+                PhoneNumber: "+50588001234"
+              ExtendedData:
+                ThreeDSecure:
+                  ChallengeWindowSize: 4
+                  ChallengeIndicator: "01"
+                  AuthenticationIndicator: "01"
+                  MessageCategory: "01"
+                MerchantResponseUrl: "https://tienda.com/?wc-api=powertranz_complete&order_id=1042"
+                HostedPage:
+                  PageSet: "PTZ/StoreName"
+                  PageName: "Checkout"
+      responses:
+        '200':
+          description: 3DS iniciado — redirigir al cliente a la página de desafío
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreeDSInitResponse'
+              example:
+                SpiToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                RedirectData: "<html>...</html>"
+                IsoResponseCode: "3D0"
+                ResponseMessage: "Authenticated"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/GatewayError'
+
+  /spi/auth:
+    post:
+      tags: [Sale & Auth]
+      summary: Autorizar (reservar fondos, capturar después)
+      description: |
+        Idéntico schema a `/spi/sale`. La diferencia es semántica:  
+        - `/spi/sale` → cobra inmediatamente al completar 3DS  
+        - `/spi/auth` → reserva fondos; requiere llamada posterior a `POST /capture`
+
+        Útil cuando la confirmación final del pedido ocurre después del pago 
+        (e.g. verificación de stock, preparación de comanda).
+      operationId: authorizePayment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaleRequest'
+      responses:
+        '200':
+          description: Autorización 3DS iniciada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreeDSInitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/GatewayError'
+
+  /spi/payment:
+    post:
+      tags: [Payment Completion]
+      summary: Completar pago con SpiToken
+      description: |
+        Finaliza la transacción después de que el cliente completa el desafío 3DS.
+
+        **Body:** un string JSON — el `SpiToken` devuelto por `/spi/sale` o `/spi/auth`.  
+        No es un objeto, es el token directamente entre comillas.
+
+        **No requiere headers de autenticación** (`PowerTranz-PowerTranzId` / 
+        `PowerTranz-PowerTranzPassword`) — el SpiToken es la credencial de sesión.
+
+        El campo `TransactionIdentifier` de la respuesta es guardado por el plugin 
+        como `transaction_id` en la orden de WooCommerce. Es el ID que se usa 
+        para capture, refund y void.
+      operationId: completePayment
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: string
+              description: SpiToken devuelto por /spi/sale o /spi/auth
+              example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+      responses:
+        '200':
+          description: Resultado final del pago
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+              examples:
+                approved:
+                  summary: Pago aprobado
+                  value:
+                    Approved: true
+                    TransactionIdentifier: "PTZ-TXN-20260620-001"
+                    AuthorizationCode: "AUTH123"
+                    RRN: "620001042001"
+                    CardBrand: "Visa"
+                    IsoResponseCode: "00"
+                    ResponseMessage: "Transaction approved"
+                    TotalAmount: 150.00
+                    CurrencyCode: "840"
+                    PanToken: "tok_xxxx"
+                    OrderIdentifier: "1042"
+                    TransactionType: 1
+                declined:
+                  summary: Pago rechazado
+                  value:
+                    Approved: false
+                    TransactionIdentifier: "PTZ-TXN-20260620-002"
+                    IsoResponseCode: "51"
+                    ResponseMessage: "Insufficient funds"
+                    TotalAmount: 150.00
+                    CurrencyCode: "840"
+                    OrderIdentifier: "1042"
+                    TransactionType: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/GatewayError'
+
+  /spi/riskmgmt:
+    post:
+      tags: [Risk Management]
+      summary: Pre-autenticación 3DS sin cargo financiero
+      description: |
+        Ejecuta el flujo 3DS y opcionalmente tokeniza la tarjeta, sin realizar 
+        ningún cargo. Útil para validar tarjetas o para integraciones con Kount.
+
+        Requiere el campo `Tokenize: true` en el body.
+      operationId: riskManagement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/SaleRequest'
+                - type: object
+                  properties:
+                    Tokenize:
+                      type: boolean
+                      default: true
+                      description: Requerido para risk management — tokeniza la tarjeta
+                    FraudCheck:
+                      type: object
+                      description: Configuración de fraud check (Kount). Opcional.
+                  required: [Tokenize]
+      responses:
+        '200':
+          description: Resultado de pre-autenticación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreeDSInitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /capture:
+    post:
+      tags: [Capture]
+      summary: Capturar fondos autorizados
+      description: |
+        Captura fondos de una transacción previamente autorizada con `/spi/auth`.
+
+        Soporta **captura parcial** (monto menor al autorizado).  
+        Para ciertos adquirentes, después de una captura parcial se requiere 
+        una llamada a `/void` para cerrar la autorización original.
+      operationId: capturePayment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureRequest'
+            example:
+              TransactionIdentifier: "PTZ-TXN-20260620-001"
+              TotalAmount: 150.00
+              TaxAmount: 19.50
+      responses:
+        '200':
+          description: Resultado de captura
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /refund:
+    post:
+      tags: [Refund]
+      summary: Reembolsar una transacción
+      description: |
+        Reembolsa total o parcialmente una transacción completada.
+
+        El campo `Refund: true` es **obligatorio** — sin él, PowerTranz rechaza la solicitud.
+
+        El plugin calcula el `TaxAmount` proporcional automáticamente:  
+        `TaxAmount = (montoReembolso / totalOrden) × impuestoTotal`
+      operationId: refundPayment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequest'
+            example:
+              TransactionIdentifier: "PTZ-TXN-20260620-001"
+              TotalAmount: 75.00
+              TaxAmount: 9.75
+              Refund: true
+              Comment: "Cliente solicitó devolución parcial"
+      responses:
+        '200':
+          description: Resultado del reembolso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /void:
+    post:
+      tags: [Void]
+      summary: Anular una autorización
+      description: |
+        Anula una autorización previa liberando los fondos reservados.
+
+        > ⚠️ **Solo se admiten anulaciones totales.** Las anulaciones parciales 
+        > no son soportadas. Para montos parciales: usar `/capture` (parcial) 
+        > seguido de `/void` para cerrar la autorización.
+      operationId: voidAuthorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoidRequest'
+            example:
+              TransactionIdentifier: "PTZ-TXN-20260620-001"
+              Comment: "Cliente canceló el pedido"
+      responses:
+        '200':
+          description: Resultado de la anulación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /wc/orders/{id}:
+    get:
+      tags: [WooCommerce Orders]
+      summary: Obtener orden de WooCommerce
+      description: |
+        Endpoint de la **WooCommerce REST API** (no PowerTranz) para leer los 
+        datos de una orden. Se documenta aquí como referencia para POS Master.
+
+        **URL real:** `GET https://tienda.com/wp-json/wc/v3/orders/{id}`
+
+        Requiere autenticación WooCommerce (Consumer Key / Consumer Secret) — 
+        no los headers de PowerTranz.
+
+        ### Campos clave para POS Master
+
+        | Campo | Descripción |
+        |-------|-------------|
+        | `id` | ID interno de WooCommerce |
+        | `number` | Número de orden legible (`#1042`) |
+        | `status` | Estado actual (`processing`, `failed`, etc.) |
+        | `total` | Total de la orden (string decimal) |
+        | `transaction_id` | `TransactionIdentifier` de PowerTranz — usar para capture/refund/void |
+        | `line_items` | Productos del pedido |
+        | `billing` | Datos del cliente |
+        | `meta_data` | Incluye `_powertranz_spi_token` y `_powertranz_redirect_data` |
+      operationId: getWooOrder
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+          description: ID de la orden de WooCommerce
+          example: 1042
+      responses:
+        '200':
+          description: Datos completos de la orden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WooOrder'
+
+components:
+
+  securitySchemes:
+    PowerTranzAuth:
+      type: apiKey
+      in: header
+      name: PowerTranz-PowerTranzId
+      description: |
+        PowerTranz usa **dos headers simultáneos** para autenticación:
+        - `PowerTranz-PowerTranzId`: Merchant ID
+        - `PowerTranz-PowerTranzPassword`: API Key
+        
+        Ambos son provistos por PowerTranz/BAC Credomatic al comercio.
+
+  responses:
+    Unauthorized:
+      description: Credenciales inválidas o faltantes
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    BadRequest:
+      description: Request inválido — campo faltante o formato incorrecto
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    GatewayError:
+      description: Error interno del gateway
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+
+    SaleRequest:
+      type: object
+      required:
+        - TransactionIdentifier
+        - TotalAmount
+        - CurrencyCode
+        - ThreeDSecure
+        - OrderIdentifier
+        - BillingAddress
+        - ExtendedData
+      properties:
+        TransactionIdentifier:
+          type: string
+          format: uuid
+          description: ID único de transacción generado por el plugin (UUID v4)
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        TotalAmount:
+          type: number
+          format: float
+          description: Monto total de la orden
+          example: 150.00
+        TaxAmount:
+          type: number
+          format: float
+          description: Monto de impuestos incluido en TotalAmount
+          example: 19.50
+        CurrencyCode:
+          type: string
+          description: |
+            Código numérico ISO 4217:
+            - `840` = USD
+            - `558` = NIO (Córdoba nicaragüense)
+            - `978` = EUR
+            - `826` = GBP
+            - `124` = CAD
+          example: "840"
+        ThreeDSecure:
+          type: boolean
+          description: Siempre `true` en esta integración
+          example: true
+        OrderIdentifier:
+          type: string
+          description: Número de orden de WooCommerce
+          example: "1042"
+        AddressMatch:
+          type: boolean
+          description: "`true` si dirección de facturación = dirección de envío"
+          example: true
+        Source:
+          $ref: '#/components/schemas/CardSource'
+        BillingAddress:
+          $ref: '#/components/schemas/Address'
+        ShippingAddress:
+          allOf:
+            - $ref: '#/components/schemas/Address'
+          description: Solo se incluye si es diferente a BillingAddress
+        ExtendedData:
+          $ref: '#/components/schemas/ExtendedData'
+
+    CardSource:
+      type: object
+      description: |
+        Datos de tarjeta para flujo directo (no Hosted Page).  
+        **En la implementación actual con Hosted Page, este objeto NO se envía.**
+      properties:
+        CardPan:
+          type: string
+          description: Número de tarjeta (PAN)
+          example: "4111111111111111"
+        CardExpiration:
+          type: string
+          description: Vencimiento en formato YYMM
+          example: "2612"
+        CardholderName:
+          type: string
+          description: Nombre del titular
+          example: "Juan García"
+        CardCvv:
+          type: string
+          description: CVV / código de seguridad
+          example: "123"
+        Token:
+          type: string
+          description: Token de tarjeta (si se usa tokenización)
+        TokenType:
+          type: string
+          description: Tipo de token
+
+    Address:
+      type: object
+      required:
+        - FirstName
+        - LastName
+        - Line1
+        - City
+        - County
+        - CountryCode
+        - EmailAddress
+        - PhoneNumber
+      properties:
+        FirstName:
+          type: string
+          description: Nombre — `billing_first_name` / `shipping_first_name`
+          example: "Juan"
+        LastName:
+          type: string
+          description: Apellido — `billing_last_name` / `shipping_last_name`
+          example: "García"
+        Line1:
+          type: string
+          description: Dirección línea 1 — `billing_address_1`
+          example: "Rotonda El Güegüense 2c al norte"
+        Line2:
+          type: string
+          description: Dirección línea 2 — `billing_address_2`. String vacío si no aplica.
+          example: ""
+        City:
+          type: string
+          description: Ciudad — `billing_city`
+          example: "Managua"
+        County:
+          type: string
+          description: País en código ISO 2 letras — `billing_country`
+          example: "NI"
+        CountryCode:
+          type: string
+          description: |
+            Código numérico ISO 3166 (convertido por el plugin):
+            - `NI` → `558`
+            - `US` → `840`
+            - `MX` → `484`
+            - `ES` → `724`
+            - `GB` → `826`
+            - `DE` → `276`
+            - `FR` → `250`
+            - `CA` → `124`
+          example: "558"
+        EmailAddress:
+          type: string
+          format: email
+          description: Email — siempre de billing (shipping no tiene email)
+          example: "juan@ejemplo.com"
+        PhoneNumber:
+          type: string
+          description: Teléfono — siempre de billing (shipping no tiene teléfono)
+          example: "+50588001234"
+
+    ExtendedData:
+      type: object
+      required:
+        - ThreeDSecure
+        - MerchantResponseUrl
+      properties:
+        ThreeDSecure:
+          type: object
+          properties:
+            ChallengeWindowSize:
+              type: integer
+              description: |
+                Tamaño de ventana del desafío 3DS:
+                - `1` = 250×400px
+                - `2` = 390×400px
+                - `3` = 500×600px
+                - `4` = 600×400px *(default)*
+                - `5` = Full screen
+              default: 4
+              example: 4
+            ChallengeIndicator:
+              type: string
+              description: "`01` = Sin preferencia (default)"
+              default: "01"
+              example: "01"
+            AuthenticationIndicator:
+              type: string
+              description: "`01` = Transacción de pago (default)"
+              default: "01"
+              example: "01"
+            MessageCategory:
+              type: string
+              description: "`01` = Autenticación de pago (default)"
+              default: "01"
+              example: "01"
+        MerchantResponseUrl:
+          type: string
+          format: uri
+          description: |
+            URL de callback donde PowerTranz envía el SpiToken después del desafío 3DS.
+            Generada automáticamente por el plugin.
+          example: "https://tienda.com/?wc-api=powertranz_complete&order_id=1042"
+        HostedPage:
+          type: object
+          description: Configuración de la página hospedada (requerida en flujo actual)
+          properties:
+            PageSet:
+              type: string
+              description: Set de plantillas configurado por comercio (ej. PTZ/StoreName)
+              example: "PTZ/StoreName"
+            PageName:
+              type: string
+              description: Nombre de página dentro del set
+              default: "Checkout"
+              example: "Checkout"
+
+    ThreeDSInitResponse:
+      type: object
+      properties:
+        SpiToken:
+          type: string
+          description: |
+            Token de sesión 3DS. El plugin lo guarda en el meta de la orden 
+            (`_powertranz_spi_token`) y lo usa para llamar a `/spi/payment`.
+          example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+        RedirectData:
+          type: string
+          description: |
+            Payload HTML/JS para renderizar la página de desafío 3DS.
+            Guardado en `_powertranz_redirect_data` en la orden.
+          example: "<html>...</html>"
+        IsoResponseCode:
+          type: string
+          description: |
+            Código de respuesta 3DS:
+            - `3D0` — Autenticación completa ✅
+            - `3D1` — 3DS no disponible para este tipo de tarjeta ✅ (puede proceder)
+            - `3D3` — Error de autenticación ❌
+          enum: ["3D0", "3D1", "3D3"]
+          example: "3D0"
+        ResponseMessage:
+          type: string
+          description: Mensaje de estado legible
+          example: "Authenticated"
+
+    PaymentResponse:
+      type: object
+      properties:
+        Approved:
+          type: boolean
+          description: |
+            `true` = pago exitoso → WooCommerce cambia orden a `processing`  
+            `false` = pago rechazado → WooCommerce cambia orden a `failed`
+          example: true
+        TransactionIdentifier:
+          type: string
+          description: |
+            ID de transacción de PowerTranz. El plugin lo guarda como 
+            `transaction_id` en la orden de WooCommerce.  
+            **Usar este ID para capture, refund y void.**
+          example: "PTZ-TXN-20260620-001"
+        AuthorizationCode:
+          type: string
+          description: Código de autorización del banco
+          example: "AUTH123"
+        RRN:
+          type: string
+          description: Retrieval Reference Number
+          example: "620001042001"
+        CardBrand:
+          type: string
+          description: Red de la tarjeta
+          example: "Visa"
+        IsoResponseCode:
+          type: string
+          description: |
+            Código ISO de respuesta de pago:
+            - `00` = Aprobado ✅
+            - `08` = Aprobado con verificación de ID ✅
+            - `10` = Aprobado parcialmente ✅
+            - `01` = Contactar emisor ❌
+            - `05` = No autorizado ❌
+            - `12` = Transacción inválida ❌
+            - `13` = Monto inválido ❌
+            - `14` = Número de tarjeta inválido ❌
+            - `51` = Fondos insuficientes ❌
+            - `54` = Tarjeta vencida ❌
+            - `59` = Fraude sospechoso ❌
+            - `61` = Límite de retiro excedido ❌
+            - `91` = Emisor no disponible ❌
+            - `96` = Falla del sistema ❌
+          example: "00"
+        ResponseMessage:
+          type: string
+          description: Mensaje de resultado legible
+          example: "Transaction approved"
+        TotalAmount:
+          type: number
+          format: float
+          description: Monto confirmado de la transacción
+          example: 150.00
+        CurrencyCode:
+          type: string
+          description: Código numérico ISO 4217 de la moneda
+          example: "840"
+        PanToken:
+          type: string
+          description: Referencia tokenizada de la tarjeta (para uso futuro)
+          example: "tok_xxxx"
+        OrderIdentifier:
+          type: string
+          description: Número de orden WooCommerce (echo del request)
+          example: "1042"
+        TransactionType:
+          type: integer
+          description: |
+            Tipo de transacción:
+            - `1` = Sale
+            - `2` = Auth
+            - `3` = Capture
+            - `4` = Refund
+            - `5` = Void
+          enum: [1, 2, 3, 4, 5]
+          example: 1
+
+    CaptureRequest:
+      type: object
+      required:
+        - TransactionIdentifier
+        - TotalAmount
+      properties:
+        TransactionIdentifier:
+          type: string
+          description: ID de la transacción original de autorización (`transaction_id` en WooCommerce)
+          example: "PTZ-TXN-20260620-001"
+        TotalAmount:
+          type: number
+          format: float
+          description: Monto a capturar. Puede ser menor al autorizado (captura parcial).
+          example: 150.00
+        TaxAmount:
+          type: number
+          format: float
+          description: Monto de impuestos. Requerido si se envió en la autorización original.
+          example: 19.50
+
+    RefundRequest:
+      type: object
+      required:
+        - TransactionIdentifier
+        - TotalAmount
+        - Refund
+      properties:
+        TransactionIdentifier:
+          type: string
+          description: ID de la transacción completada (`transaction_id` en WooCommerce)
+          example: "PTZ-TXN-20260620-001"
+        TotalAmount:
+          type: number
+          format: float
+          description: Monto a reembolsar
+          example: 75.00
+        TaxAmount:
+          type: number
+          format: float
+          description: Impuesto proporcional (calculado por el plugin automáticamente)
+          example: 9.75
+        Refund:
+          type: boolean
+          description: "**Obligatorio** — siempre `true`"
+          enum: [true]
+          example: true
+        Comment:
+          type: string
+          description: Razón del reembolso
+          example: "Cliente solicitó devolución parcial"
+
+    VoidRequest:
+      type: object
+      required:
+        - TransactionIdentifier
+      properties:
+        TransactionIdentifier:
+          type: string
+          description: ID de la autorización a anular (`transaction_id` en WooCommerce)
+          example: "PTZ-TXN-20260620-001"
+        Comment:
+          type: string
+          description: Razón de la anulación
+          example: "Cliente canceló el pedido"
+
+    WooOrder:
+      type: object
+      description: Orden de WooCommerce — campos relevantes para POS Master
+      properties:
+        id:
+          type: integer
+          description: ID interno de WooCommerce
+          example: 1042
+        number:
+          type: string
+          description: Número de orden legible
+          example: "#1042"
+        status:
+          type: string
+          description: Estado de la orden
+          enum: [pending, processing, on-hold, completed, cancelled, refunded, failed]
+          example: "processing"
+        currency:
+          type: string
+          description: Código ISO 4217 alfabético de la moneda
+          example: "USD"
+        total:
+          type: string
+          description: Total de la orden (string decimal)
+          example: "150.00"
+        total_tax:
+          type: string
+          description: Total de impuestos
+          example: "19.50"
+        subtotal:
+          type: string
+          description: Subtotal de productos antes de impuestos y envío
+          example: "130.50"
+        shipping_total:
+          type: string
+          description: Costo de envío
+          example: "0.00"
+        discount_total:
+          type: string
+          description: Descuento aplicado
+          example: "0.00"
+        date_created:
+          type: string
+          format: date-time
+          description: Fecha y hora de creación (ISO 8601)
+          example: "2026-06-20T14:30:00-06:00"
+        date_modified:
+          type: string
+          format: date-time
+          description: Última modificación
+          example: "2026-06-20T14:35:22-06:00"
+        payment_method:
+          type: string
+          description: ID del gateway de pago
+          example: "powertranz"
+        payment_method_title:
+          type: string
+          description: Nombre del gateway mostrado al cliente
+          example: "Pago con tarjeta"
+        transaction_id:
+          type: string
+          description: |
+            `TransactionIdentifier` de PowerTranz guardado por el plugin.  
+            **Usar este valor para llamadas a `/capture`, `/refund` y `/void`.**
+          example: "PTZ-TXN-20260620-001"
+        customer_note:
+          type: string
+          description: Nota del cliente al hacer el pedido
+          example: "Mesa 4"
+        billing:
+          $ref: '#/components/schemas/WooBillingAddress'
+        line_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WooLineItem'
+        meta_data:
+          type: array
+          description: Metadatos de la orden — incluye campos específicos de PowerTranz
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+                example: "_powertranz_spi_token"
+              value:
+                type: string
+                example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+          example:
+            - key: "_powertranz_spi_token"
+              value: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+            - key: "_powertranz_redirect_data"
+              value: "<html>...</html>"
+
+    WooBillingAddress:
+      type: object
+      properties:
+        first_name:
+          type: string
+          example: "Juan"
+        last_name:
+          type: string
+          example: "García"
+        email:
+          type: string
+          format: email
+          example: "juan@ejemplo.com"
+        phone:
+          type: string
+          example: "+50588001234"
+        address_1:
+          type: string
+          example: "Rotonda El Güegüense 2c al norte"
+        address_2:
+          type: string
+          example: ""
+        city:
+          type: string
+          example: "Managua"
+        country:
+          type: string
+          description: Código ISO 2 letras
+          example: "NI"
+
+    WooLineItem:
+      type: object
+      properties:
+        id:
+          type: integer
+          description: ID del line item
+          example: 5
+        name:
+          type: string
+          description: Nombre del producto
+          example: "Hamburguesa clásica"
+        product_id:
+          type: integer
+          description: ID del producto en WooCommerce
+          example: 88
+        variation_id:
+          type: integer
+          description: ID de variación (0 si no aplica)
+          example: 0
+        quantity:
+          type: integer
+          description: Cantidad ordenada
+          example: 2
+        sku:
+          type: string
+          description: SKU del producto
+          example: "BURG-001"
+        price:
+          type: string
+          description: Precio unitario (string decimal)
+          example: "65.25"
+        subtotal:
+          type: string
+          description: Subtotal de línea antes de impuestos
+          example: "130.50"
+        total:
+          type: string
+          description: Total de línea después de descuentos, antes de impuestos
+          example: "130.50"
+        total_tax:
+          type: string
+          description: Impuesto de esta línea
+          example: "16.97"
+
+    ErrorResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          description: Descripción del error
+          example: "Invalid credentials"
+        code:
+          type: string
+          description: Código de error interno
+          example: "AUTH_FAILED"
