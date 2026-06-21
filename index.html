@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>WooCommerce × PowerTranz API · Volcano Labs</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌋</text></svg>"/>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700&family=Roboto:wght@300;400;500&display=swap" rel="stylesheet"/>
+  <style>
+    body { margin: 0; padding: 0; }
+  </style>
+</head>
+<body>
+  <redoc
+    spec-url="powertranz-openapi.yaml"
+    theme='{
+      "colors": {
+        "primary": { "main": "#E0552B" },
+        "success": { "main": "#16A34A" },
+        "warning": { "main": "#F59E0B" },
+        "error":   { "main": "#DC2626" },
+        "text":    { "primary": "#0F172A", "secondary": "#475569" },
+        "http": {
+          "get":    "#16A34A",
+          "post":   "#2563EB",
+          "delete": "#DC2626"
+        }
+      },
+      "typography": {
+        "fontSize": "15px",
+        "fontFamily": "Roboto, sans-serif",
+        "headings": { "fontFamily": "Montserrat, sans-serif", "fontWeight": "700" },
+        "code": { "fontFamily": "Courier New, monospace", "fontSize": "13px" }
+      },
+      "sidebar": {
+        "backgroundColor": "#1E293B",
+        "textColor": "#E2E8F0",
+        "activeTextColor": "#FB923C"
+      },
+      "rightPanel": {
+        "backgroundColor": "#0F172A",
+        "textColor": "#E2E8F0"
+      }
+    }'
+  ></redoc>
+  <script src="https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js"></script>
+</body>
+</html>
